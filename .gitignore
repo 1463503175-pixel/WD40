@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+build/
+dist/
+release/
+data/
+vendor/
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.bak
+.venv/
+.venv-f2/
