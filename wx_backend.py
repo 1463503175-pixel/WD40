@@ -657,78 +657,83 @@ def scan_wx_videos(
     limit: int = 32,
     exclude_paths: Optional[set[str]] = None,
 ) -> list[dict]:
+    """严格依据视频号 data.db 读取已下载记录，彻底与抖音目录/清空操作隔离。"""
     meta_rows = _load_db_video_meta()
-    by_name: dict[str, dict] = {}
-    for row in meta_rows:
-        fp = str(row.get("file_path") or "")
-        if fp:
-            by_name[Path(fp).name.lower()] = row
-
     excluded = {p.lower() for p in (exclude_paths or set()) if p}
     items: list[dict] = []
     seen_paths: set[str] = set()
-    scan_dirs = [Path(folder)]
+    cur_dir = Path(folder) if folder else None
 
-    for d in scan_dirs:
-        if not d.exists():
+    for row in meta_rows:
+        name = str(row.get("name") or "").strip()
+        if not name:
             continue
-        try:
-            entries = sorted(
-                (
-                    e
-                    for e in d.iterdir()
-                    if e.is_file()
-                    and e.suffix.lower() in (".mp4", ".mov", ".mkv", ".webm")
-                    and not e.name.lower().endswith((".tmp", ".part"))
-                ),
-                key=lambda x: x.stat().st_mtime,
-                reverse=True,
-            )
-        except Exception:
-            continue
-        for f in entries:
+        candidates: list[Path] = []
+        raw_fp = str(row.get("file_path") or "").strip()
+        if raw_fp:
+            candidates.append(Path(raw_fp))
+        if cur_dir is not None:
+            alt = cur_dir / name
+            if alt not in candidates:
+                candidates.append(alt)
+
+        f: Optional[Path] = None
+        for cand in candidates:
             try:
-                st = f.stat()
+                if cand.is_file():
+                    f = cand
+                    break
             except Exception:
                 continue
-            if st.st_size < 1024 or st.st_mtime <= hidden_before:
-                continue
-            norm = str(f.resolve()).lower()
-            if norm in seen_paths or norm in excluded:
-                continue
-            seen_paths.add(norm)
-            row = by_name.get(f.name.lower(), {})
-            author = str(row.get("author") or "").strip()
-            w = int(row.get("width") or 0)
-            h = int(row.get("height") or 0)
-            short_side = min(w, h) if (w and h) else max(w, h)
-            res = f"{short_side}p" if short_side else ""
-            ft = row.get("finish_time")
-            ts_val = st.st_mtime
-            if ft:
-                try:
-                    ft_f = float(ft)
-                    if ft_f > 1e12:
-                        ft_f /= 1000.0
-                    if ft_f > 1e8:
-                        ts_val = ft_f
-                except Exception:
-                    pass
-            dt_str = datetime.fromtimestamp(ts_val).strftime("%m-%d %H:%M")
-            size_mb = st.st_size / (1024 * 1024)
-            items.append(
-                {
-                    "title": f.name,
-                    "author": author,
-                    "time_str": dt_str,
-                    "resolution": res,
-                    "size_mb": round(size_mb, 1),
-                    "file_path": str(f),
-                    "mtime": st.st_mtime,
-                }
-            )
-            if len(items) >= limit:
-                return items
+        if f is None:
+            continue
+
+        try:
+            st = f.stat()
+        except Exception:
+            continue
+        if st.st_size < 1024:
+            continue
+
+        norm = str(f.resolve()).lower()
+        if norm in seen_paths or norm in excluded:
+            continue
+
+        ft = row.get("finish_time")
+        ts_val = st.st_mtime
+        if ft:
+            try:
+                ft_f = float(ft)
+                if ft_f > 1e12:
+                    ft_f /= 1000.0
+                if ft_f > 1e8:
+                    ts_val = ft_f
+            except Exception:
+                pass
+        if max(ts_val, st.st_mtime) <= hidden_before:
+            continue
+
+        seen_paths.add(norm)
+        author = str(row.get("author") or "").strip()
+        w = int(row.get("width") or 0)
+        h = int(row.get("height") or 0)
+        short_side = min(w, h) if (w and h) else max(w, h)
+        res = f"{short_side}p" if short_side else ""
+        dt_str = datetime.fromtimestamp(ts_val).strftime("%m-%d %H:%M")
+        size_mb = st.st_size / (1024 * 1024)
+        items.append(
+            {
+                "title": f.name,
+                "author": author,
+                "time_str": dt_str,
+                "resolution": res,
+                "size_mb": round(size_mb, 1),
+                "file_path": str(f),
+                "mtime": ts_val,
+            }
+        )
+        if len(items) >= limit:
+            break
     return items
 
 
