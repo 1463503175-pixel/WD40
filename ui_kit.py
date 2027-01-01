@@ -84,17 +84,47 @@ def open_path(path_str: str) -> None:
 
 
 def reveal_in_folder(path_str: str) -> None:
+    """在资源管理器中精确打开所在文件夹并高亮选中文件（兼容空格/# /逗号/中文/Emoji）。"""
     p = Path(path_str)
+    if not p.exists():
+        if p.parent.exists() and os.name == "nt":
+            subprocess.Popen(f'explorer.exe "{p.parent}"')
+        return
+    if os.name != "nt":
+        return
+    if p.is_dir():
+        subprocess.Popen(f'explorer.exe "{p}"')
+        return
+    # 1. 优先用 Win32 Shell SHOpenFolderAndSelectItems，彻底绕开 explorer.exe 参数引号解析 bug
     try:
-        if os.name == "nt":
-            if p.exists() and p.is_file():
-                subprocess.Popen(["explorer", f"/select,{p}"])
-            elif p.exists():
-                subprocess.Popen(["explorer", str(p)])
-            elif p.parent.exists():
-                subprocess.Popen(["explorer", str(p.parent)])
+        shell32 = ctypes.windll.shell32
+        ole32 = ctypes.windll.ole32
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_ulong
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        ole32.CoInitialize(None)
+        pidl = shell32.ILCreateFromPathW(str(p.resolve()))
+        if pidl:
+            try:
+                hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                if hr == 0:
+                    return
+            finally:
+                shell32.ILFree(pidl)
     except Exception:
         pass
+    # 2. 兜底：原始字符串传参（引号只包路径，不包 /select,）
+    try:
+        subprocess.Popen(f'explorer.exe /select,"{p.resolve()}"')
+    except Exception:
+        try:
+            subprocess.Popen(f'explorer.exe "{p.parent.resolve()}"')
+        except Exception:
+            pass
 
 
 def make_rounded_image(
@@ -210,12 +240,13 @@ if ($null -ne $bmp) {
     return None
 
 
-def compose_blur_cover(img_path: Path, cw: int, ch: int, top_radius: int = 12) -> ImageTk.PhotoImage:
-    """统一 1:1 正方形封面：同图高斯模糊铺底（零黑边）+ 前景完整居中 + 仅顶部圆角。"""
+def compose_blur_cover_with_luma(
+    img_path: Path, cw: int, ch: int, top_radius: int = 12
+) -> tuple[ImageTk.PhotoImage, float]:
+    """统一 1:1 正方形封面：同图高斯模糊铺底（零黑边）+ 前景完整居中 + 仅顶部圆角，并返回右上角平均亮度。"""
     src = Image.open(img_path).convert("RGB")
     sw, sh = src.size
 
-    # 背景同图放大裁切 + 高斯模糊
     bg_scale = max(cw / max(1, sw), ch / max(1, sh))
     bw, bh = max(cw, int(sw * bg_scale)), max(ch, int(sh * bg_scale))
     bg = src.resize((bw, bh), Image.Resampling.BILINEAR)
@@ -225,11 +256,22 @@ def compose_blur_cover(img_path: Path, cw: int, ch: int, top_radius: int = 12) -
     bg = ImageEnhance.Color(bg).enhance(1.18)
     bg = ImageEnhance.Brightness(bg).enhance(0.92)
 
-    # 前景等比完整显示，不裁人脸与字幕
     fg_scale = min(cw / max(1, sw), ch / max(1, sh))
     fw, fh = max(1, int(sw * fg_scale)), max(1, int(sh * fg_scale))
     fg = src.resize((fw, fh), Image.Resampling.LANCZOS)
     bg.paste(fg, ((cw - fw) // 2, (ch - fh) // 2))
+
+    # 采样封面右上角 36x36 感知亮度（用于右上角 × 自动反色）
+    rx0 = max(0, cw - 44)
+    rx1 = max(rx0 + 1, cw - 8)
+    ry0 = 8
+    ry1 = min(ch, 44)
+    patch = bg.crop((rx0, ry0, rx1, ry1)).convert("RGB")
+    pxs = list(patch.getdata())
+    if pxs:
+        luma = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in pxs) / len(pxs)
+    else:
+        luma = 200.0
 
     if top_radius > 0:
         scale = 2
@@ -239,15 +281,20 @@ def compose_blur_cover(img_path: Path, cw: int, ch: int, top_radius: int = 12) -
         d.rounded_rectangle((0, 0, cw * scale - 1, ch * scale - 1), radius=tr, fill=255)
         d.rectangle((0, ch * scale // 2, cw * scale - 1, ch * scale - 1), fill=255)
         mask = mask.resize((cw, ch), Image.Resampling.LANCZOS)
-        base = Image.new("RGB", (cw, ch), BG_SURFACE)
+        base = Image.new("RGB", (cw, ch), BG_SCREEN)
         base.paste(bg, (0, 0), mask)
         bg = base
 
-    return ImageTk.PhotoImage(bg)
+    return ImageTk.PhotoImage(bg), float(luma)
+
+
+def compose_blur_cover(img_path: Path, cw: int, ch: int, top_radius: int = 12) -> ImageTk.PhotoImage:
+    photo, _luma = compose_blur_cover_with_luma(img_path, cw, ch, top_radius=top_radius)
+    return photo
 
 
 def make_placeholder_cover(cw: int, ch: int, top_radius: int = 12) -> ImageTk.PhotoImage:
-    return make_rounded_image(cw, ch, top_radius, "#E8ECF2", BG_SURFACE)
+    return make_rounded_image(cw, ch, top_radius, "#E8ECF2", BG_SCREEN)
 
 
 class PillButton(tk.Canvas):
