@@ -4,10 +4,6 @@
 
 ### 视频下载与本地内容管理
 
-<p align="center">
-  <img src="assets/wd40-real-screenshot.webp" alt="WD40 Windows 桌面应用实际运行界面" width="100%" />
-</p>
-
 一个 Windows 桌面工具。将链接输入、下载记录、内容预览和保存位置集中在简洁的窗口中。
 
 [获取 Windows 版本](../../releases) · [查看源码](../../tree/main) · [问题反馈](../../issues)
