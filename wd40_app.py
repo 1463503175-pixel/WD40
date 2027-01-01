@@ -491,11 +491,6 @@ class WD40App:
         dock = RoundedDock(top, height=self._px(60), radius=self._px(14), pad_x=self._px(12))
         dock.pack(fill="x")
 
-        # 极细 2px 蓝色实时下载进度条（空闲时与底色同色隐藏）
-        self._dd_prog_canvas = tk.Canvas(top, height=self._px(3), bg=BG_SCREEN, highlightthickness=0, bd=0)
-        self._dd_prog_canvas.pack(fill="x", pady=(self._px(3), 0))
-        self._dd_prog_pct = 0.0
-
         self._dd_entry = tk.Entry(
             dock.inner,
             font=(FONT_FAMILY, 11),
@@ -631,24 +626,46 @@ class WD40App:
         self._is_downloading = True
         self._dd_btn.set_disabled(True)
         self._dd_btn.set_text("下载中")
-        self._dd_status_lbl.configure(text="正在解析…", fg=TEXT_SECONDARY)
+        self._dd_status_lbl.configure(text="", fg=TEXT_SECONDARY)
 
-        def on_prog(pct: float, done: int, total: int, spd: float, _title: str) -> None:
+        task_id = f"active_{time.time()}"
+        active_item: dict = {
+            "id": task_id,
+            "url": url,
+            "title": "正在解析作品信息…",
+            "status": "downloading",
+            "percent": 0.0,
+            "progress_text": "正在解析…",
+            "author": "",
+            "time": datetime.now().strftime("%H:%M"),
+            "files": [],
+        }
+        self._active_dd_widgets: dict = {}
+        self.dd_history.insert(0, active_item)
+        self._render_dd_grid()
+
+        last_ui_t = [0.0]
+
+        def on_prog(pct: float, done: int, total: int, spd: float, title: str) -> None:
+            now = time.monotonic()
+            if pct < 100.0 and (now - last_ui_t[0]) < 0.18:
+                return
+            last_ui_t[0] = now
+
             def apply() -> None:
-                self._set_dd_progress(pct)
+                active_item["percent"] = max(0.0, min(100.0, pct))
+                if title:
+                    active_item["title"] = title
                 if total > 0:
                     dmb = done / 1048576.0
                     tmb = total / 1048576.0
                     spd_txt = f" · {spd:.1f} MB/s" if spd > 0 else ""
-                    self._dd_status_lbl.configure(
-                        text=f"{pct:.0f}% · {dmb:.1f}/{tmb:.1f} MB{spd_txt}",
-                        fg=ACCENT_BLUE,
-                    )
+                    active_item["progress_text"] = f"{pct:.0f}% · {dmb:.1f}/{tmb:.1f} MB{spd_txt}"
                 elif done > 0:
-                    self._dd_status_lbl.configure(
-                        text=f"已下 {done / 1048576.0:.1f} MB",
-                        fg=ACCENT_BLUE,
-                    )
+                    active_item["progress_text"] = f"已下 {done / 1048576.0:.1f} MB"
+                else:
+                    active_item["progress_text"] = "正在连接…"
+                self._update_active_dd_card(active_item)
             self._post_ui(apply)
 
         def worker() -> None:
@@ -663,14 +680,16 @@ class WD40App:
                 self._is_downloading = False
                 self._dd_btn.set_disabled(False)
                 self._dd_btn.set_text("下载")
-                self._set_dd_progress(0.0)
+                self._active_dd_widgets = {}
                 if res.success:
-                    self._dd_status_lbl.configure(text="下载完成", fg=GREEN)
+                    self._dd_status_lbl.configure(text="", fg=GREEN)
                     self._dd_entry.delete(0, "end")
                     self._dd_focus_out(None)  # type: ignore[arg-type]
                     first_file = res.files[0] if res.files else ""
                     spec_txt = str(res.message or "").split("（")[0].split("(")[0].strip()
-                    entry = {
+                    active_item.update({
+                        "status": "done",
+                        "percent": 100.0,
                         "url": res.url or url,
                         "title": Path(first_file).name if first_file else "抖音视频",
                         "author": getattr(res, "author", "") or "",
@@ -680,30 +699,39 @@ class WD40App:
                         "files": list(res.files),
                         "file_path": first_file,
                         "elapsed_sec": round(res.elapsed_sec or 0.0, 1),
-                    }
-                    self.dd_history.insert(0, entry)
-                    self.dd_history = self.dd_history[:40]
+                    })
+                    self.dd_history = [h for h in self.dd_history if h.get("status") != "downloading"][:40]
                     save_history(self.dd_history)
                     self._render_dd_grid()
                 else:
-                    self._dd_status_lbl.configure(text=(res.message or "下载失败")[:28], fg=ORANGE)
+                    active_item["status"] = "failed"
+                    active_item["progress_text"] = (res.message or "下载失败")[:36]
                     self._append_log(f"抖音下载失败: {res.message}")
+                    self._render_dd_grid()
             self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _set_dd_progress(self, pct: float) -> None:
-        self._dd_prog_pct = max(0.0, min(100.0, pct))
-        c = self._dd_prog_canvas
-        c.delete("all")
-        if self._dd_prog_pct <= 0.0:
+    def _update_active_dd_card(self, item: dict) -> None:
+        w = getattr(self, "_active_dd_widgets", {}) or {}
+        if not w:
             return
-        w = max(1, c.winfo_width())
-        h = max(2, c.winfo_height())
-        c.create_rectangle(0, 0, w, h, fill="#DDE3EC", outline="")
-        fw = int(w * (self._dd_prog_pct / 100.0))
-        if fw > 0:
-            c.create_rectangle(0, 0, fw, h, fill=ACCENT_BLUE, outline="")
+        title_lbl = w.get("title_lbl")
+        if title_lbl and title_lbl.winfo_exists():
+            title_lbl.configure(text=strip_mp4_ext(str(item.get("title") or "正在解析…")))
+        pct_lbl = w.get("pct_lbl")
+        if pct_lbl and pct_lbl.winfo_exists():
+            pct_lbl.configure(text=str(item.get("progress_text") or ""))
+        bar = w.get("bar")
+        if bar and bar.winfo_exists():
+            bar.delete("all")
+            bw = max(1, bar.winfo_width())
+            bh = max(3, bar.winfo_height())
+            bar.create_rectangle(0, 0, bw, bh, fill="#E4E8EF", outline="")
+            pct = float(item.get("percent") or 0.0)
+            fw = int(bw * max(0.0, min(1.0, pct / 100.0)))
+            if fw > 0:
+                bar.create_rectangle(0, 0, fw, bh, fill=ACCENT_BLUE, outline="")
 
     def _clear_dd_history(self) -> None:
         self.dd_history = []
@@ -1049,7 +1077,7 @@ class WD40App:
             body = tk.Frame(outer, bg=BG_SURFACE)
 
             title_raw = strip_mp4_ext(str(item.get("title") or Path(self._resolve_item_file(item) or "视频").name))
-            tk.Label(
+            title_lbl = tk.Label(
                 body,
                 text=title_raw,
                 font=(FONT_FAMILY, 9, "bold"),
@@ -1058,74 +1086,102 @@ class WD40App:
                 anchor="w",
                 justify="left",
                 wraplength=body_w,
-            ).pack(fill="x", anchor="w")
+            )
+            title_lbl.pack(fill="x", anchor="w")
 
-            author = str(item.get("author") or "").strip()
-            tstr = str(item.get("time_str") or item.get("time") or item.get("created_at") or "").strip()
-            if author and tstr:
-                meta_txt = f"@{author} · {tstr}"
-            elif author:
-                meta_txt = f"@{author}"
-            else:
-                meta_txt = tstr
-            if meta_txt:
-                tk.Label(
-                    body,
-                    text=meta_txt,
-                    font=(FONT_FAMILY, 8),
-                    fg=TEXT_TERTIARY,
+            status = str(item.get("status") or "done")
+            if status in ("downloading", "failed"):
+                foot = tk.Frame(body, bg=BG_SURFACE)
+                foot.pack(side="bottom", fill="x", pady=(self._px(10), 0))
+                bar = tk.Canvas(foot, height=self._px(4), bg="#E4E8EF", highlightthickness=0, bd=0)
+                bar.pack(fill="x", pady=(0, self._px(6)))
+                pct = float(item.get("percent") or 0.0)
+                if status == "downloading" and pct > 0:
+                    bar.update_idletasks()
+                    bw = max(body_w, bar.winfo_width())
+                    bar.create_rectangle(0, 0, int(bw * min(1.0, pct / 100.0)), self._px(4), fill=ACCENT_BLUE, outline="")
+                elif status == "failed":
+                    bar.create_rectangle(0, 0, body_w, self._px(4), fill=ORANGE, outline="")
+                pct_lbl = tk.Label(
+                    foot,
+                    text=str(item.get("progress_text") or ("下载失败" if status == "failed" else "正在解析…")),
+                    font=(FONT_FAMILY, 8, "bold" if status == "downloading" else "normal"),
+                    fg=ACCENT_BLUE if status == "downloading" else ORANGE,
                     bg=BG_SURFACE,
                     anchor="w",
-                ).pack(fill="x", anchor="w", pady=(self._px(5), 0))
+                    justify="left",
+                    wraplength=body_w,
+                )
+                pct_lbl.pack(fill="x", anchor="w")
+                if status == "downloading":
+                    self._active_dd_widgets = {"title_lbl": title_lbl, "pct_lbl": pct_lbl, "bar": bar}
+            else:
+                author = str(item.get("author") or "").strip()
+                tstr = str(item.get("time_str") or item.get("time") or item.get("created_at") or "").strip()
+                if author and tstr:
+                    meta_txt = f"@{author} · {tstr}"
+                elif author:
+                    meta_txt = f"@{author}"
+                else:
+                    meta_txt = tstr
+                if meta_txt:
+                    tk.Label(
+                        body,
+                        text=meta_txt,
+                        font=(FONT_FAMILY, 8),
+                        fg=TEXT_TERTIARY,
+                        bg=BG_SURFACE,
+                        anchor="w",
+                    ).pack(fill="x", anchor="w", pady=(self._px(5), 0))
 
-            foot = tk.Frame(body, bg=BG_SURFACE)
-            foot.pack(side="bottom", fill="x", pady=(self._px(8), 0))
+                foot = tk.Frame(body, bg=BG_SURFACE)
+                foot.pack(side="bottom", fill="x", pady=(self._px(8), 0))
 
-            spec_parts = []
-            if item.get("resolution"):
-                spec_parts.append(str(item["resolution"]))
-            if item.get("size_mb"):
-                spec_parts.append(f"{float(item['size_mb']):.1f} MB")
-            spec_txt = " · ".join(spec_parts)
-            if not spec_txt and item.get("message"):
-                msg_raw = str(item["message"]).split("（")[0].split("(")[0].strip()
-                if msg_raw:
-                    spec_txt = msg_raw
-            if not spec_txt:
-                spec_txt = "视频"
-            tk.Label(
-                foot, text=spec_txt, font=(FONT_FAMILY, 8), fg=TEXT_MUTED, bg=BG_SURFACE, anchor="w"
-            ).pack(side="left")
+                spec_parts = []
+                if item.get("resolution"):
+                    spec_parts.append(str(item["resolution"]))
+                if item.get("size_mb"):
+                    spec_parts.append(f"{float(item['size_mb']):.1f} MB")
+                spec_txt = " · ".join(spec_parts)
+                if not spec_txt and item.get("message"):
+                    msg_raw = str(item["message"]).split("（")[0].split("(")[0].strip()
+                    if msg_raw:
+                        spec_txt = msg_raw
+                if not spec_txt:
+                    spec_txt = "视频"
+                tk.Label(
+                    foot, text=spec_txt, font=(FONT_FAMILY, 8), fg=TEXT_MUTED, bg=BG_SURFACE, anchor="w"
+                ).pack(side="left")
 
-            fp = self._resolve_item_file(item)
-            btns = tk.Frame(foot, bg=BG_SURFACE)
-            btns.pack(side="right")
-            PillButton(
-                btns,
-                text="位置",
-                command=lambda p=fp: reveal_in_folder(p),
-                width=self._px(44),
-                height=self._px(26),
-                radius=self._px(6),
-                bg="#F2F4F7",
-                hover_bg="#E4E7EC",
-                fg="#1F2329",
-                font_size=8,
-                parent_bg=BG_SURFACE,
-            ).pack(side="left", padx=(0, self._px(5)))
-            PillButton(
-                btns,
-                text="打开",
-                command=lambda p=fp: open_path(p),
-                width=self._px(44),
-                height=self._px(26),
-                radius=self._px(6),
-                bg=ACCENT_DARK,
-                hover_bg=ACCENT_DARK_HOVER,
-                fg="#FFFFFF",
-                font_size=8,
-                parent_bg=BG_SURFACE,
-            ).pack(side="left")
+                fp = self._resolve_item_file(item)
+                btns = tk.Frame(foot, bg=BG_SURFACE)
+                btns.pack(side="right")
+                PillButton(
+                    btns,
+                    text="位置",
+                    command=lambda p=fp: reveal_in_folder(p),
+                    width=self._px(44),
+                    height=self._px(26),
+                    radius=self._px(6),
+                    bg="#F2F4F7",
+                    hover_bg="#E4E7EC",
+                    fg="#1F2329",
+                    font_size=8,
+                    parent_bg=BG_SURFACE,
+                ).pack(side="left", padx=(0, self._px(5)))
+                PillButton(
+                    btns,
+                    text="打开",
+                    command=lambda p=fp: open_path(p),
+                    width=self._px(44),
+                    height=self._px(26),
+                    radius=self._px(6),
+                    bg=ACCENT_DARK,
+                    hover_bg=ACCENT_DARK_HOVER,
+                    fg="#FFFFFF",
+                    font_size=8,
+                    parent_bg=BG_SURFACE,
+                ).pack(side="left")
 
             body.update_idletasks()
             req_h = max(self._px(92), body.winfo_reqheight())
