@@ -52,6 +52,7 @@ class AppConfig:
     max_retries: int = 3
     timeout: int = 20
     wx_hidden_before: float = 0.0
+    wx_hidden_files: List[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "AppConfig":
