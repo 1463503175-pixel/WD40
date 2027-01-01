@@ -396,6 +396,53 @@ def sync_wx_download_dir(download_dir: str) -> bool:
     return False
 
 
+def kill_stray_wx_cores(expected_exe: Path) -> list[int]:
+    """终止从其他旧目录启动的 wx_video_download.exe，确保始终使用 WD40 自己的 config.yaml。"""
+    killed: list[int] = []
+    target_norm = str(expected_exe.resolve()).lower()
+    if os.name != "nt":
+        return killed
+    try:
+        ps = (
+            "Get-CimInstance Win32_Process -Filter \"Name='wx_video_download.exe'\" | "
+            "ForEach-Object { \"$($_.ProcessId)|$($_.ExecutablePath)\" }"
+        )
+        out = subprocess.check_output(
+            ["powershell.exe", "-NoProfile", "-Command", ps],
+            creationflags=_CREATE_NO_WINDOW,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=8,
+        )
+        for line in out.splitlines():
+            if "|" not in line:
+                continue
+            pid_s, exe_p = line.split("|", 1)
+            exe_p = exe_p.strip()
+            if not exe_p:
+                continue
+            try:
+                norm = str(Path(exe_p).resolve()).lower()
+            except Exception:
+                norm = exe_p.lower()
+            if norm != target_norm:
+                try:
+                    pid = int(pid_s.strip())
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        creationflags=_CREATE_NO_WINDOW,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    killed.append(pid)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return killed
+
+
 def get_process_state() -> tuple[list[int], bool, bool]:
     """一次 tasklist 返回 (wx_downloader_pids, clash_running, wechat_running)。"""
     pids: list[int] = []
@@ -572,27 +619,44 @@ def _load_db_video_meta() -> list[dict]:
         con.row_factory = sqlite3.Row
         rows = con.execute(
             """
-            SELECT dr.file_path, dr.finish_time, dr.size,
-                   cv.width, cv.height, cv.title,
-                   a.nickname AS author
+            SELECT dr.name, dr.download_dir, dr.finish_time, dr.size, dr.extra,
+                   cv.width, cv.height,
+                   a.nickname AS account_author
             FROM download_resource dr
             LEFT JOIN content_video cv ON dr.content_id = cv.id
             LEFT JOIN content_account ca ON dr.content_id = ca.content_id
             LEFT JOIN account a ON ca.account_id = a.id
-            WHERE dr.file_path IS NOT NULL AND dr.file_path != ''
+            WHERE dr.name IS NOT NULL AND dr.name != ''
             ORDER BY dr.finish_time DESC
-            LIMIT 80
+            LIMIT 100
             """
         ).fetchall()
         for r in rows:
-            meta.append(dict(r))
+            d = dict(r)
+            author = str(d.get("account_author") or "").strip()
+            extra_raw = d.get("extra")
+            if extra_raw:
+                try:
+                    ex = json.loads(extra_raw)
+                    if isinstance(ex, dict) and str(ex.get("author") or "").strip():
+                        author = str(ex["author"]).strip()
+                except Exception:
+                    pass
+            d["author"] = author
+            d["file_path"] = str(Path(str(d.get("download_dir") or "")) / str(d.get("name") or ""))
+            meta.append(d)
         con.close()
     except Exception:
         pass
     return meta
 
 
-def scan_wx_videos(folder: str, hidden_before: float = 0.0, limit: int = 32) -> list[dict]:
+def scan_wx_videos(
+    folder: str,
+    hidden_before: float = 0.0,
+    limit: int = 32,
+    exclude_paths: Optional[set[str]] = None,
+) -> list[dict]:
     meta_rows = _load_db_video_meta()
     by_name: dict[str, dict] = {}
     for row in meta_rows:
@@ -600,13 +664,10 @@ def scan_wx_videos(folder: str, hidden_before: float = 0.0, limit: int = 32) -> 
         if fp:
             by_name[Path(fp).name.lower()] = row
 
+    excluded = {p.lower() for p in (exclude_paths or set()) if p}
     items: list[dict] = []
     seen_paths: set[str] = set()
     scan_dirs = [Path(folder)]
-    win_dl = Path.home() / "Downloads"
-    if win_dl.exists() and win_dl.resolve() != Path(folder).resolve():
-        # 仅在统一目录为空或匹配 data.db 记录时回退查看
-        pass
 
     for d in scan_dirs:
         if not d.exists():
@@ -633,7 +694,7 @@ def scan_wx_videos(folder: str, hidden_before: float = 0.0, limit: int = 32) -> 
             if st.st_size < 1024 or st.st_mtime <= hidden_before:
                 continue
             norm = str(f.resolve()).lower()
-            if norm in seen_paths:
+            if norm in seen_paths or norm in excluded:
                 continue
             seen_paths.add(norm)
             row = by_name.get(f.name.lower(), {})
