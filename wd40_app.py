@@ -491,6 +491,11 @@ class WD40App:
         dock = RoundedDock(top, height=self._px(60), radius=self._px(14), pad_x=self._px(12))
         dock.pack(fill="x")
 
+        # 极细 2px 蓝色实时下载进度条（空闲时与底色同色隐藏）
+        self._dd_prog_canvas = tk.Canvas(top, height=self._px(3), bg=BG_SCREEN, highlightthickness=0, bd=0)
+        self._dd_prog_canvas.pack(fill="x", pady=(self._px(3), 0))
+        self._dd_prog_pct = 0.0
+
         self._dd_entry = tk.Entry(
             dock.inner,
             font=(FONT_FAMILY, 11),
@@ -628,11 +633,20 @@ class WD40App:
         self._dd_btn.set_text("下载中")
         self._dd_status_lbl.configure(text="正在解析…", fg=TEXT_SECONDARY)
 
-        def on_prog(pct: float, _done: int, _total: int, spd: float, _title: str) -> None:
+        def on_prog(pct: float, done: int, total: int, spd: float, _title: str) -> None:
             def apply() -> None:
-                if pct > 0:
+                self._set_dd_progress(pct)
+                if total > 0:
+                    dmb = done / 1048576.0
+                    tmb = total / 1048576.0
+                    spd_txt = f" · {spd:.1f} MB/s" if spd > 0 else ""
                     self._dd_status_lbl.configure(
-                        text=f"{pct:.0f}% · {spd:.1f} MB/s" if spd > 0 else f"{pct:.0f}%",
+                        text=f"{pct:.0f}% · {dmb:.1f}/{tmb:.1f} MB{spd_txt}",
+                        fg=ACCENT_BLUE,
+                    )
+                elif done > 0:
+                    self._dd_status_lbl.configure(
+                        text=f"已下 {done / 1048576.0:.1f} MB",
                         fg=ACCENT_BLUE,
                     )
             self._post_ui(apply)
@@ -640,39 +654,56 @@ class WD40App:
         def worker() -> None:
             try:
                 res: DownloadResult = download_douyin_url(
-                    url, self.cfg, on_progress=on_prog, on_log=self._append_log
+                    url, self.cfg, log_cb=self._append_log, progress_cb=on_prog
                 )
             except Exception as e:
-                res = DownloadResult(ok=False, message=str(e))
+                res = DownloadResult(success=False, url=url, message=str(e))
 
             def finish() -> None:
                 self._is_downloading = False
                 self._dd_btn.set_disabled(False)
                 self._dd_btn.set_text("下载")
-                if res.ok:
+                self._set_dd_progress(0.0)
+                if res.success:
                     self._dd_status_lbl.configure(text="下载完成", fg=GREEN)
                     self._dd_entry.delete(0, "end")
                     self._dd_focus_out(None)  # type: ignore[arg-type]
+                    first_file = res.files[0] if res.files else ""
+                    spec_txt = str(res.message or "").split("（")[0].split("(")[0].strip()
                     entry = {
-                        "title": res.title or Path(res.file_path).name if res.file_path else "抖音视频",
+                        "url": res.url or url,
+                        "title": Path(first_file).name if first_file else "抖音视频",
                         "author": getattr(res, "author", "") or "",
+                        "time": datetime.now().strftime("%H:%M"),
                         "time_str": datetime.now().strftime("%m-%d %H:%M"),
-                        "resolution": res.resolution or "",
-                        "size_mb": round(res.size_mb or 0.0, 1),
-                        "elapsed_s": round(res.elapsed_s or 0.0, 1),
-                        "file_path": res.file_path or "",
-                        "cover_path": res.cover_path or "",
+                        "message": res.message or spec_txt,
+                        "files": list(res.files),
+                        "file_path": first_file,
+                        "elapsed_sec": round(res.elapsed_sec or 0.0, 1),
                     }
                     self.dd_history.insert(0, entry)
                     self.dd_history = self.dd_history[:40]
                     save_history(self.dd_history)
                     self._render_dd_grid()
                 else:
-                    self._dd_status_lbl.configure(text=res.message[:28] or "下载失败", fg=ORANGE)
+                    self._dd_status_lbl.configure(text=(res.message or "下载失败")[:28], fg=ORANGE)
                     self._append_log(f"抖音下载失败: {res.message}")
             self._post_ui(finish)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _set_dd_progress(self, pct: float) -> None:
+        self._dd_prog_pct = max(0.0, min(100.0, pct))
+        c = self._dd_prog_canvas
+        c.delete("all")
+        if self._dd_prog_pct <= 0.0:
+            return
+        w = max(1, c.winfo_width())
+        h = max(2, c.winfo_height())
+        c.create_rectangle(0, 0, w, h, fill="#DDE3EC", outline="")
+        fw = int(w * (self._dd_prog_pct / 100.0))
+        if fw > 0:
+            c.create_rectangle(0, 0, fw, h, fill=ACCENT_BLUE, outline="")
 
     def _clear_dd_history(self) -> None:
         self.dd_history = []
@@ -1145,7 +1176,7 @@ class WD40App:
         def upgrade_f2() -> None:
             f2_lbl.configure(text="正在检查更新…")
             def job() -> None:
-                ok, msg = install_or_upgrade_f2(on_log=self._append_log)
+                ok, msg = install_or_upgrade_f2(log_cb=self._append_log)
                 self._post_ui(lambda: f2_lbl.configure(text=f"f2 {get_f2_version()}" if ok else msg[:24]))
             threading.Thread(target=job, daemon=True).start()
 
