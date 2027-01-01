@@ -380,6 +380,7 @@ def _download_via_mobile_share(
     cfg: AppConfig,
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
+    allow_rename: bool = False,
 ) -> DownloadResult:
     """免 Cookie 主通道：解析移动端分享页并直接流式下载无水印 1080p/720p 视频或图集。"""
     t0 = time.monotonic()
@@ -491,6 +492,11 @@ def _download_via_mobile_share(
         candidates.append(("默认清晰度", raw_clean))
 
         dest_mp4 = save_dir / f"{title}.mp4"
+        if allow_rename and dest_mp4.exists():
+            idx = 2
+            while (save_dir / f"{title}_{idx}.mp4").exists():
+                idx += 1
+            dest_mp4 = save_dir / f"{title}_{idx}.mp4"
         for label, cand_url in candidates:
             emit(f"正在下载无水印视频（{label}）…")
             ok, nbytes, err = _stream_download_file(
@@ -622,17 +628,27 @@ def download_douyin_url(
     cfg: AppConfig,
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
+    allow_rename: bool = False,
 ) -> DownloadResult:
     """下载单个抖音无水印作品：优先免 Cookie 极速直下，失败自动回退 f2。"""
     t0 = time.monotonic()
 
     # 若用户未要求额外保存音频/封面（默认极简场景），优先走免 Cookie 极速通道
     if not (cfg.music or cfg.cover):
-        fast = _download_via_mobile_share(url, cfg, log_cb=log_cb, progress_cb=progress_cb)
+        fast = _download_via_mobile_share(
+            url, cfg, log_cb=log_cb, progress_cb=progress_cb, allow_rename=allow_rename
+        )
         if fast.success:
             return fast
         if log_cb:
-            log_cb("免 Cookie 通道未完成，自动切换至 f2 兜底引擎…")
+            log_cb(f"免 Cookie 通道未完成（{fast.message}），自动切换至 f2 兜底引擎…")
+        if not is_f2_installed():
+            return DownloadResult(
+                success=False,
+                url=url,
+                message=fast.message or "下载失败",
+                elapsed_sec=time.monotonic() - t0,
+            )
 
     if not is_f2_installed():
         return DownloadResult(
