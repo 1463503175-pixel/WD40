@@ -6,6 +6,8 @@
 
 ### 更清爽的视频下载与管理体验
 
+<p align="center"><img src="assets/hero.svg" alt="WD40 实际界面布局示意" width="100%" /></p>
+
 
 一款面向 Windows 的轻量桌面工具。  
 统一入口、集中保存、自动整理，让视频下载与管理更简单。
