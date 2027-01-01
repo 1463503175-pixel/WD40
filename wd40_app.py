@@ -55,7 +55,7 @@ from ui_kit import (
     IOSToggle,
     PillButton,
     RoundedDock,
-    compose_blur_cover,
+    compose_blur_cover_with_luma,
     enable_dpi_awareness,
     extract_windows_thumb,
     make_placeholder_cover,
@@ -77,6 +77,7 @@ from wx_backend import (
     export_clash_yaml,
     get_process_state,
     install_root_cert,
+    kill_stray_wx_cores,
     read_autoconfig_url,
     read_system_proxy,
     recover_crash_proxy,
@@ -175,6 +176,7 @@ class WD40App:
         self._stop_bg = False
         self._log_lines: list[str] = []
         self._photo_refs: dict[str, ImageTk.PhotoImage] = {}
+        self._photo_lumas: dict[str, float] = {}
         self._thumb_pending: set[str] = set()
         self._last_clip = ""
         self._is_downloading = False
@@ -210,6 +212,7 @@ class WD40App:
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<FocusIn>", self._on_focus_in)
+        self.root.bind_all("<MouseWheel>", self._on_global_wheel)
 
         # Initial async bootstrap (non-blocking)
         threading.Thread(target=self._bootstrap_wx_core, daemon=True).start()
@@ -620,9 +623,25 @@ class WD40App:
         if not urls:
             self._dd_status_lbl.configure(text="未识别到抖音链接", fg=ORANGE)
             return
-        self._start_dd_download(urls[0])
+        target_url = urls[0]
+        allow_rename = False
+        exists = any(
+            str(it.get("status") or "done") == "done" and str(it.get("url") or "").strip() == target_url
+            for it in self.dd_history
+        )
+        if exists:
+            keep = messagebox.askyesno(
+                "视频已存在",
+                "该链接已在下载记录中。\n是否仍要重新下载并自动加 _2 另存一份？",
+                parent=self.root,
+            )
+            if not keep:
+                self._dd_status_lbl.configure(text="已取消重复下载", fg=TEXT_SECONDARY)
+                return
+            allow_rename = True
+        self._start_dd_download(target_url, allow_rename=allow_rename)
 
-    def _start_dd_download(self, url: str) -> None:
+    def _start_dd_download(self, url: str, allow_rename: bool = False) -> None:
         self._is_downloading = True
         self._dd_btn.set_disabled(True)
         self._dd_btn.set_text("下载中")
@@ -671,7 +690,7 @@ class WD40App:
         def worker() -> None:
             try:
                 res: DownloadResult = download_douyin_url(
-                    url, self.cfg, log_cb=self._append_log, progress_cb=on_prog
+                    url, self.cfg, log_cb=self._append_log, progress_cb=on_prog, allow_rename=allow_rename
                 )
             except Exception as e:
                 res = DownloadResult(success=False, url=url, message=str(e))
@@ -705,7 +724,7 @@ class WD40App:
                     self._render_dd_grid()
                 else:
                     active_item["status"] = "failed"
-                    active_item["progress_text"] = (res.message or "下载失败")[:36]
+                    active_item["progress_text"] = str(res.message or "下载失败").strip()
                     self._append_log(f"抖音下载失败: {res.message}")
                     self._render_dd_grid()
             self._post_ui(finish)
@@ -801,6 +820,11 @@ class WD40App:
 
     def _bootstrap_wx_core(self) -> None:
         ok, msg = ensure_wx_core(self.cfg.download_dir)
+        killed = kill_stray_wx_cores(WX_EXE)
+        if killed:
+            self._post_ui(lambda: self._append_log(f"已接管旧版视频号内核 (PID {killed})"))
+            # 接管后立即启动 WD40 自己的内核（使用 WD40 统一保存目录）
+            self._post_ui(self._start_wx)
         total, fixed, _paths = scan_and_fix_engine_configs()
         self._config_total = total
         self._post_ui(lambda: self._append_log(f"视频号内核就绪: {msg}" if ok else msg))
@@ -946,10 +970,64 @@ class WD40App:
             self._wx_dock_lbl.configure(text="未启动", fg=TEXT_PRIMARY)
         self.root.after(1200, self._refresh_wx_ui)
 
+    def _dd_file_set(self) -> set[str]:
+        out: set[str] = set()
+        for it in self.dd_history:
+            fp = self._resolve_item_file(it)
+            if fp:
+                try:
+                    out.add(str(Path(fp).resolve()).lower())
+                except Exception:
+                    out.add(fp.lower())
+        return out
+
+    def _wx_exclude_set(self) -> set[str]:
+        out = self._dd_file_set()
+        for p in (self.cfg.wx_hidden_files or []):
+            if p:
+                out.add(str(p).lower())
+        return out
+
     def _reload_wx_videos(self) -> None:
-        self.wx_history = scan_wx_videos(self.cfg.download_dir, hidden_before=self.cfg.wx_hidden_before, limit=32)
+        self.wx_history = scan_wx_videos(
+            self.cfg.download_dir,
+            hidden_before=self.cfg.wx_hidden_before,
+            limit=32,
+            exclude_paths=self._wx_exclude_set(),
+        )
         self._wx_count_lbl.configure(text=f"最近记录 ({len(self.wx_history)})")
         self._render_wx_grid()
+
+    def _delete_single_card(self, which: str, item: dict) -> None:
+        if which == "dd":
+            self.dd_history = [h for h in self.dd_history if h is not item]
+            save_history(self.dd_history)
+            self._render_dd_grid()
+        else:
+            fp = self._resolve_item_file(item)
+            if fp:
+                try:
+                    norm = str(Path(fp).resolve()).lower()
+                except Exception:
+                    norm = fp.lower()
+                if norm not in [x.lower() for x in self.cfg.wx_hidden_files]:
+                    self.cfg.wx_hidden_files.append(norm)
+                    self.cfg.save()
+            self.wx_history = [h for h in self.wx_history if h is not item]
+            self._render_wx_grid()
+
+    def _on_global_wheel(self, e: tk.Event) -> None:
+        if self._settings_win is not None and self._settings_win.winfo_exists():
+            return
+        canvas = self._dd_canvas if self._active_tab == "dd" else self._wx_canvas
+        bbox = canvas.bbox("all")
+        if not bbox:
+            return
+        content_h = bbox[3] - bbox[1]
+        if content_h <= canvas.winfo_height() + 4:
+            return
+        step = -1 if e.delta > 0 else 1
+        canvas.yview_scroll(step * 2, "units")
 
     def _clear_wx_history(self) -> None:
         self.cfg.wx_hidden_before = time.time()
@@ -962,26 +1040,26 @@ class WD40App:
     # 统一 4 列 1:1 毛玻璃正方形同行等高卡片网格
     # ------------------------------------------------------------------
     def _make_scroll_grid(self, parent: tk.Frame) -> tuple[tk.Canvas, tk.Frame]:
-        wrap = tk.Frame(parent, bg=BG_SCREEN, padx=self.PAD_X)
-        wrap.pack(fill="both", expand=True)
+        wrap = tk.Frame(parent, bg=BG_SCREEN)
+        wrap.pack(fill="both", expand=True, padx=(self.PAD_X, self._px(8)))
         canvas = tk.Canvas(wrap, bg=BG_SCREEN, highlightthickness=0, bd=0)
+        vbar = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview, width=self._px(10))
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side="right", fill="y", padx=(self._px(8), 0))
         canvas.pack(side="left", fill="both", expand=True)
         grid = tk.Frame(canvas, bg=BG_SCREEN)
         win_id = canvas.create_window(0, 0, anchor="nw", window=grid)
         grid._win_id = win_id  # type: ignore[attr-defined]
         grid.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind(
-            "<MouseWheel>",
-            lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
-        )
         return canvas, grid
 
     def _on_grid_resize(self, which: str, width: int) -> None:
         canvas = self._dd_canvas if which == "dd" else self._wx_canvas
         grid = self._dd_grid if which == "dd" else self._wx_grid
-        canvas.itemconfigure(grid._win_id, width=max(200, width))  # type: ignore[attr-defined]
-        new_cols = max(2, min(5, (width + self.GAP) // (self._px(240) + self.GAP)))
-        new_card_w = max(self._px(190), (width - self.GAP * (new_cols - 1)) // new_cols)
+        usable_w = max(200, width - self._px(4))
+        canvas.itemconfigure(grid._win_id, width=usable_w)  # type: ignore[attr-defined]
+        new_cols = max(2, min(5, (usable_w + self.GAP) // (self._px(230) + self.GAP)))
+        new_card_w = max(self._px(180), (usable_w - self.GAP * (new_cols - 1)) // new_cols)
         if abs(new_card_w - self.CARD_W) > 6 or new_cols != self.COLS:
             self.COLS = new_cols
             self.CARD_W = new_card_w
@@ -995,13 +1073,13 @@ class WD40App:
 
     def _render_dd_grid(self) -> None:
         self._dd_count_lbl.configure(text=f"最近记录 ({len(self.dd_history)})")
-        self._render_grid(self._dd_grid, self.dd_history, "暂无下载记录")
+        self._render_grid(self._dd_grid, self.dd_history, "暂无下载记录", which="dd")
 
     def _render_wx_grid(self) -> None:
         self._wx_count_lbl.configure(text=f"最近记录 ({len(self.wx_history)})")
-        self._render_grid(self._wx_grid, self.wx_history, "暂无视频记录")
+        self._render_grid(self._wx_grid, self.wx_history, "暂无视频记录", which="wx")
 
-    def _render_grid(self, grid: tk.Frame, items: list[dict], empty_text: str) -> None:
+    def _render_grid(self, grid: tk.Frame, items: list[dict], empty_text: str, which: str = "dd") -> None:
         for w in grid.winfo_children():
             w.destroy()
         if not items:
@@ -1011,7 +1089,7 @@ class WD40App:
             return
         cols = max(1, self.COLS)
         for r_idx in range(0, len(items), cols):
-            self._build_card_row(grid, items[r_idx : r_idx + cols], r_idx // cols)
+            self._build_card_row(grid, items[r_idx : r_idx + cols], r_idx // cols, which=which)
 
     def _resolve_item_file(self, item: dict) -> str:
         fp = str(item.get("file_path") or "").strip()
@@ -1022,13 +1100,31 @@ class WD40App:
             return str(files[0] or "").strip()
         return ""
 
-    def _ensure_cover_async(self, item: dict, canvas: tk.Canvas, img_id: int) -> None:
+    def _apply_del_contrast(self, canvas: tk.Canvas, line_ids: list[int], luma: float) -> None:
+        if not line_ids or not canvas.winfo_exists():
+            return
+        fg = "#FFFFFF" if luma < 145.0 else "#141518"
+        for lid in line_ids:
+            try:
+                canvas.itemconfigure(lid, fill=fg)
+            except Exception:
+                pass
+
+    def _ensure_cover_async(
+        self,
+        item: dict,
+        canvas: tk.Canvas,
+        img_id: int,
+        del_line_ids: Optional[list[int]] = None,
+    ) -> None:
         fp = str(item.get("cover_path") or self._resolve_item_file(item) or "")
         if not fp:
             return
         cache_key = f"{fp}|{self.COVER_W}"
         if cache_key in self._photo_refs:
             canvas.itemconfigure(img_id, image=self._photo_refs[cache_key])
+            if del_line_ids and cache_key in self._photo_lumas:
+                self._apply_del_contrast(canvas, del_line_ids, self._photo_lumas[cache_key])
             return
         if cache_key in self._thumb_pending:
             return
@@ -1042,10 +1138,13 @@ class WD40App:
 
             def apply() -> None:
                 try:
-                    photo = compose_blur_cover(thumb_path, self.COVER_W, self.COVER_H, top_radius=self._px(12))
+                    photo, luma = compose_blur_cover_with_luma(thumb_path, self.COVER_W, self.COVER_H, top_radius=self._px(12))
                     self._photo_refs[cache_key] = photo
+                    self._photo_lumas[cache_key] = luma
                     if canvas.winfo_exists():
                         canvas.itemconfigure(img_id, image=photo)
+                        if del_line_ids:
+                            self._apply_del_contrast(canvas, del_line_ids, luma)
                 except Exception:
                     pass
                 finally:
@@ -1054,7 +1153,7 @@ class WD40App:
 
         threading.Thread(target=job, daemon=True).start()
 
-    def _build_card_row(self, grid: tk.Frame, row_items: list[dict], row: int) -> None:
+    def _build_card_row(self, grid: tk.Frame, row_items: list[dict], row: int, which: str = "dd") -> None:
         cw, ch = self.COVER_W, self.COVER_H
         top_r = self._px(12)
         pad_x = self._px(12)
@@ -1145,6 +1244,9 @@ class WD40App:
                 spec_txt = " · ".join(spec_parts)
                 if not spec_txt and item.get("message"):
                     msg_raw = str(item["message"]).split("（")[0].split("(")[0].strip()
+                    for pfx in ("已完成，", "已完成,", "已完成 "):
+                        if msg_raw.startswith(pfx):
+                            msg_raw = msg_raw[len(pfx):].strip()
                     if msg_raw:
                         spec_txt = msg_raw
                 if not spec_txt:
@@ -1201,7 +1303,62 @@ class WD40App:
             outer.create_image(0, 0, anchor="nw", image=bg_card)
             img_id = outer.create_image(0, 0, anchor="nw", image=ph)
             outer.create_window(pad_x, ch + pad_y_top, anchor="nw", window=body, width=body_w, height=max_body_h)
-            self._ensure_cover_async(item, outer, img_id)
+
+            # 悬停卡片时右上角显示自适应明暗反色极简 ×（深底白 × / 浅底黑 ×，仅删界面记录不删文件）
+            del_line_ids: list[int] = []
+            if str(item.get("status") or "done") != "downloading":
+                x_hit = self._px(28)
+                x_pad = self._px(6)
+                x_arm = self._px(5)
+                x_cx = cw - x_pad - x_hit // 2
+                x_cy = x_pad + x_hit // 2
+                hit_rect = outer.create_rectangle(
+                    x_cx - x_hit // 2, x_cy - x_hit // 2, x_cx + x_hit // 2, x_cy + x_hit // 2,
+                    fill="", outline="", state="hidden", tags="del_btn",
+                )
+                l1 = outer.create_line(
+                    x_cx - x_arm, x_cy - x_arm, x_cx + x_arm, x_cy + x_arm,
+                    fill="#141518", width=max(1.6, self._px(2)), capstyle="round",
+                    state="hidden", tags="del_btn",
+                )
+                l2 = outer.create_line(
+                    x_cx + x_arm, x_cy - x_arm, x_cx - x_arm, x_cy + x_arm,
+                    fill="#141518", width=max(1.6, self._px(2)), capstyle="round",
+                    state="hidden", tags="del_btn",
+                )
+                del_line_ids = [l1, l2]
+                del_items = [hit_rect, l1, l2]
+                outer.tag_bind("del_btn", "<ButtonRelease-1>", lambda _e, w=which, it=item: self._delete_single_card(w, it))
+
+                def _show_del(_e: tk.Event, cv: tk.Canvas = outer, ids: list[int] = del_items) -> None:
+                    try:
+                        for i in ids:
+                            cv.itemconfigure(i, state="normal")
+                            cv.tag_raise(i)
+                    except Exception:
+                        pass
+
+                def _hide_del(e: tk.Event, cv: tk.Canvas = outer, ids: list[int] = del_items) -> None:
+                    try:
+                        rx, ry = cv.winfo_rootx(), cv.winfo_rooty()
+                        rw, rh = cv.winfo_width(), cv.winfo_height()
+                        if rx <= e.x_root < rx + rw and ry <= e.y_root < ry + rh:
+                            return
+                        for i in ids:
+                            cv.itemconfigure(i, state="hidden")
+                    except Exception:
+                        pass
+
+                def _bind_hover_recursive(widget: tk.Misc) -> None:
+                    widget.bind("<Enter>", _show_del, add="+")
+                    widget.bind("<Leave>", _hide_del, add="+")
+                    for ch_w in widget.winfo_children():
+                        _bind_hover_recursive(ch_w)
+
+                _bind_hover_recursive(outer)
+                _bind_hover_recursive(body)
+
+            self._ensure_cover_async(item, outer, img_id, del_line_ids=del_line_ids or None)
 
     # ------------------------------------------------------------------
     # 设置弹窗（收纳引擎版本、根证书、Clash 规则导出与日志）
